@@ -120,14 +120,25 @@ def parse_tickets_info(tickets_data: list[dict[str, Any]], map: dict[str, str]) 
     for ticket in tickets_data:
         prices = extract_prices(ticket.get("yp_info_new", ""), ticket.get("seat_discount_info", ""), ticket)
         dw_flag = extract_dw_flags(ticket.get("dw_flag", ""))
-        start_hours, start_minutes = [int(x) for x in ticket["start_time"].split(":")]
-        duration_hours, duration_minutes = [int(x) for x in ticket["lishi"].split(":")]
-        start_date = _parse_start_train_date(ticket["start_train_date"]).replace(hour=start_hours, minute=start_minutes)
-        arrive_date = start_date + timedelta(hours=duration_hours, minutes=duration_minutes)
+        start_date_text = ""
+        arrive_date_text = ""
+        try:
+            start_hours, start_minutes = [int(x) for x in ticket["start_time"].split(":")]
+            duration_hours, duration_minutes = [int(x) for x in ticket["lishi"].split(":")]
+            start_date = _parse_start_train_date(ticket["start_train_date"]).replace(hour=start_hours, minute=start_minutes)
+            arrive_date = start_date + timedelta(hours=duration_hours, minutes=duration_minutes)
+            start_date_text = start_date.strftime("%Y-%m-%d")
+            arrive_date_text = arrive_date.strftime("%Y-%m-%d")
+        except (ValueError, AttributeError, KeyError):
+            # local fix: suspended trains (e.g. 列车运行图调整,暂停发售) carry start_time "24:00" and lishi "99:59"
+            try:
+                start_date_text = _parse_start_train_date(ticket["start_train_date"]).strftime("%Y-%m-%d")
+            except Exception:
+                start_date_text = ticket.get("start_train_date", "")
         result.append({
             "train_no": ticket.get("train_no"),
-            "start_date": start_date.strftime("%Y-%m-%d"),
-            "arrive_date": arrive_date.strftime("%Y-%m-%d"),
+            "start_date": start_date_text,
+            "arrive_date": arrive_date_text,
             "start_train_code": ticket.get("station_train_code"),
             "start_time": ticket.get("start_time"),
             "arrive_time": ticket.get("arrive_time"),
@@ -137,7 +148,9 @@ def parse_tickets_info(tickets_data: list[dict[str, Any]], map: dict[str, str]) 
             "from_station_telecode": ticket.get("from_station_telecode"),
             "to_station_telecode": ticket.get("to_station_telecode"),
             "prices": prices,
-            "dw_flag": dw_flag
+            "dw_flag": dw_flag,
+            "button_text_info": ticket.get("button_text_info", ""),
+            "can_web_buy": ticket.get("canWebBuy", ""),
         })
     return result
 
@@ -160,6 +173,9 @@ def format_tickets_info(tickets_info: list[dict[str, Any]]) -> str:
     result = "车次|出发站 -> 到达站|出发时间 -> 到达时间|历时\n"
     for ticket_info in tickets_info:
         info = f"{ticket_info['start_train_code']} {ticket_info['from_station']}(telecode:{ticket_info['from_station_telecode']}) -> {ticket_info['to_station']}(telecode:{ticket_info['to_station_telecode']}) {ticket_info['start_time']} -> {ticket_info['arrive_time']} 历时：{ticket_info['lishi']}"
+        button_text = ticket_info.get("button_text_info", "")
+        if button_text and button_text != "预订":
+            info += f" [{button_text}]"
         for price in ticket_info["prices"]:
             info += f"\n- {price['seat_name']}: {format_ticket_status(price.get('num', ''))} {price['price']}元"
         result += info + "\n"
@@ -351,6 +367,75 @@ def check_date(date: str) -> bool:
     return input_date >= now
 
 
+LEFT_TICKET_PATH = ""  # local fix: 12306 rotates the leftTicket query endpoint (queryG/queryZ/...)
+LEFT_TICKET_FALLBACK_PATHS = ["leftTicket/queryG", "leftTicket/queryZ", "leftTicket/queryA", "leftTicket/query", "leftTicket/queryX"]
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "Referer": f"{API_BASE}/otn/leftTicket/init",
+    "X-Requested-With": "XMLHttpRequest",
+}
+
+
+def _left_ticket_json(path: str, params: dict[str, str], cookies: dict[str, str] | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Return (ticket json, None) on success, or (None, next leftTicket path) if 12306 points elsewhere."""
+    name = path.strip("/").split("/")[-1]
+    url = f"{API_BASE}/otn/leftTicket/{name}"
+    try:
+        response = requests.get(url, params=params, cookies=cookies, headers=BROWSER_HEADERS, allow_redirects=False, timeout=20)
+    except Exception as error:
+        print(f"Error making 12306 request: {error}", file=sys.stderr)
+        return None, None
+    next_path = None
+    try:
+        body = response.json()
+    except Exception:
+        body = None
+    if isinstance(body, dict):
+        data = body.get("data")
+        if isinstance(data, dict) and "result" in data:
+            return body, None
+        c_url = body.get("c_url")
+        if isinstance(c_url, str) and "leftTicket/" in c_url:
+            next_path = "leftTicket/" + c_url.split("leftTicket/")[-1]
+    location = response.headers.get("Location", "")
+    if next_path is None and location:
+        match = re.search(r"leftTicket/(query\w*)", location)
+        if match:
+            next_path = f"leftTicket/{match.group(1)}"
+    return None, next_path
+
+
+def query_left_ticket(params: dict[str, str], cookies: dict[str, str] | None) -> dict[str, Any] | None:
+    """Query left tickets, following 12306 endpoint rotation via CLeftTicketUrl / 302 c_url."""
+    global LEFT_TICKET_PATH
+    candidates: list[str] = []
+    if LEFT_TICKET_PATH:
+        candidates.append(LEFT_TICKET_PATH)
+    else:
+        try:
+            init_html = requests.get(f"{API_BASE}/otn/leftTicket/init", headers=BROWSER_HEADERS, cookies=cookies, timeout=20).text
+            match = re.search(r"CLeftTicketUrl\s*=\s*'([^']+)'", init_html)
+            if match:
+                candidates.append(match.group(1))
+        except Exception:
+            pass
+    candidates += [p for p in ["leftTicket/query"] + LEFT_TICKET_FALLBACK_PATHS if p not in candidates]
+    tried: set[str] = set()
+    queue = list(candidates)
+    while queue and len(tried) < 8:
+        path = queue.pop(0)
+        if path in tried:
+            continue
+        tried.add(path)
+        data, next_path = _left_ticket_json(path, params, cookies)
+        if data is not None:
+            LEFT_TICKET_PATH = path
+            return data
+        if next_path and next_path not in tried:
+            queue.insert(0, next_path)
+    return None
+
+
 def make_12306_request(url: str, scheme: dict[str, str] | None = None, cookies: dict[str, str] | None = None, headers: dict[str, str] | None = None, return_text: bool = False) -> Any:
     scheme = scheme or {}
     headers = headers or {}
@@ -381,17 +466,22 @@ def get_stations() -> dict[str, dict[str, str]]:
     return stations_data
 
 
+LCQUERY_FALLBACK_PATH = "/lcquery/queryG"  # local fix: /otn/lcQuery/init now redirects to login
+
+
 def get_lc_query_path() -> str:
     html = make_12306_request(LCQUERY_INIT_URL, return_text=True)
-    if html is None or not isinstance(html, str): raise RuntimeError("Error: get 12306 web page failed.")
+    if html is None or not isinstance(html, str):
+        return LCQUERY_FALLBACK_PATH
     match = re.search(r" var lc_search_url = '(.+?)'", html)
-    if not match: raise RuntimeError("Error: get station name js file failed.")
+    if not match:
+        return LCQUERY_FALLBACK_PATH
     return match.group(1)
 
 
 def init() -> None:
     global STATIONS, CITY_STATIONS, CITY_CODES, NAME_STATIONS, LCQUERY_PATH
-    lcquery_path_cache_file = os.path.join(__file__, "..", "lcquery_path")
+    lcquery_path_cache_file = os.path.join(os.path.dirname(__file__), "lcquery_path")
     if os.path.exists(lcquery_path_cache_file) and os.path.getmtime(lcquery_path_cache_file) > time.time() - 86400: # 缓存一天
         with open(lcquery_path_cache_file, "r", encoding="utf-8") as f:
             LCQUERY_PATH = f.read()
@@ -400,7 +490,7 @@ def init() -> None:
         with open(lcquery_path_cache_file, "w", encoding="utf-8") as f:
             f.write(LCQUERY_PATH)
     
-    stations_cache_file = os.path.join(__file__, "..", "stations.json")
+    stations_cache_file = os.path.join(os.path.dirname(__file__), "stations.json")
     if os.path.exists(stations_cache_file) and os.path.getmtime(stations_cache_file) > time.time() - 86400: # 缓存一天
         with open(stations_cache_file, "r", encoding="utf-8") as f:
             STATIONS = json.load(f)
@@ -430,12 +520,12 @@ def tool_get_current_date() -> str:
 
 def tool_refresh_cache() -> str:
     """手动刷新站点与查询路径缓存，强制重新执行一次初始化流程。"""
-    lcquery_path_cache_file = os.path.join(__file__, "..", "lcquery_path")
+    lcquery_path_cache_file = os.path.join(os.path.dirname(__file__), "lcquery_path")
     LCQUERY_PATH = get_lc_query_path()
     with open(lcquery_path_cache_file, "w", encoding="utf-8") as f:
         f.write(LCQUERY_PATH)
     
-    stations_cache_file = os.path.join(__file__, "..", "stations.json")
+    stations_cache_file = os.path.join(os.path.dirname(__file__), "stations.json")
     STATIONS = get_stations()
     with open(stations_cache_file, "w", encoding="utf-8") as f:
         json.dump(STATIONS, f, ensure_ascii=False)
@@ -493,8 +583,7 @@ def tool_get_tickets(
     if not cookies:
         return "Error: Get cookie failed. Check your network."
 
-    query_response = make_12306_request(
-        f"{API_BASE}/otn/leftTicket/query",
+    query_response = query_left_ticket(
         {
             "leftTicketDTO.train_date": date,
             "leftTicketDTO.from_station": from_station_code,
